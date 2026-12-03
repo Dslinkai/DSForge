@@ -1,0 +1,634 @@
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index ff83f7d4c3..571cd9a6f0 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1859,6 +1859,16 @@ class VllmConfig:
+                 "optimization level defaults."
+             )
+ 
++        # DSForge: inject TokenLeap default K schedule before dynamic-SD gates.
++        if self.speculative_config is not None:
++            from vllm.v1.spec_decode.dynamic.tokenleap_policy import (
++                maybe_inject_tokenleap_schedule,
++            )
++
++            maybe_inject_tokenleap_schedule(
++                self.speculative_config, self.additional_config
++            )
++
+         self._maybe_disable_dynamic_sd_for_data_parallel()
+         self._maybe_disable_dynamic_sd_for_v1()
+         self._maybe_override_dynamic_sd_cudagraph_mode()
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py
+index 51f4ddf349..e278dc20dd 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/lmcache_mp_connector.py
+@@ -17,6 +17,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+     KVConnectorMetadata,
+     KVConnectorRole,
+ )
++from vllm.distributed.kv_transfer.kv_connector.v1.dsforge_mp_lookup_stats import (
++    get_dsforge_mp_lookup_stats,
++)
+ from vllm.v1.attention.backend import AttentionMetadata
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.outputs import KVConnectorOutput
+@@ -1214,4 +1217,56 @@ def _resolve_lmcache_mp_connector() -> type[KVConnectorBase_V1]:
+         return LMCacheMPConnectorUpstream
+ 
+ 
+-LMCacheMPConnector = _resolve_lmcache_mp_connector()
++def _wrap_with_dsforge_lookup_stats(
++    base_cls: type[KVConnectorBase_V1],
++) -> type[KVConnectorBase_V1]:
++    """Wrap resolved MP connector to emit DSForgeMPLookup counters (no semantic change)."""
++
++    class DSForgeMPLookupObsConnector(base_cls):  # type: ignore[valid-type,misc]
++        def __init__(self, *args: Any, **kwargs: Any) -> None:
++            super().__init__(*args, **kwargs)
++            if self.role == KVConnectorRole.SCHEDULER:
++                get_dsforge_mp_lookup_stats().announce()
++
++        def get_num_new_matched_tokens(
++            self,
++            request: "Request",
++            num_computed_tokens: int,
++        ) -> tuple[int | None, bool]:
++            need_to_load, is_async = super().get_num_new_matched_tokens(
++                request, num_computed_tokens
++            )
++            if need_to_load is None:
++                return need_to_load, is_async
++
++            external_tokens = 0
++            trackers = getattr(self, "request_trackers", None)
++            tracker = trackers.get(request.request_id) if trackers else None
++            if tracker is not None:
++                if hasattr(tracker, "num_lmcache_hit_tokens"):
++                    external_tokens = int(tracker.num_lmcache_hit_tokens)
++                elif hasattr(tracker, "num_lmcache_hit_blocks"):
++                    block_size = int(getattr(self, "vllm_block_size", 16))
++                    external_tokens = int(tracker.num_lmcache_hit_blocks) * block_size
++            elif need_to_load > 0:
++                external_tokens = int(need_to_load) + int(num_computed_tokens)
++
++            get_dsforge_mp_lookup_stats().record(
++                request.request_id,
++                num_computed_tokens=num_computed_tokens,
++                external_tokens=external_tokens,
++                need_to_load=int(need_to_load),
++            )
++            return need_to_load, is_async
++
++        def shutdown(self) -> None:
++            if self.role == KVConnectorRole.SCHEDULER:
++                get_dsforge_mp_lookup_stats().dump(reason="shutdown")
++            return super().shutdown()
++
++    DSForgeMPLookupObsConnector.__name__ = f"DSForgeObs_{base_cls.__name__}"
++    DSForgeMPLookupObsConnector.__qualname__ = DSForgeMPLookupObsConnector.__name__
++    return DSForgeMPLookupObsConnector
++
++
++LMCacheMPConnector = _wrap_with_dsforge_lookup_stats(_resolve_lmcache_mp_connector())
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py
+index 4a9c99d61c..f1d9db185b 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/base_scheduler.py
+@@ -170,6 +170,13 @@ class NixlBaseConnectorScheduler:
+                 "kv_recompute_threshold", 64
+             )
+         )
++        # Optional upper bound (DSForge / TF-01c): skip remote pull when the
++        # remote token count exceeds this value (slow interconnect). 0 = off.
++        self.kv_xfer_max_tokens: int = int(
++            vllm_config.kv_transfer_config.get_from_extra_config(
++                "kv_xfer_max_tokens", 0
++            )
++        )
+ 
+         # Bi-directional KV transfer feature supports KV block
+         # transfers from D node to P node
+@@ -192,6 +199,12 @@ class NixlBaseConnectorScheduler:
+                 self.kv_recompute_threshold,
+                 self.decoder_kv_blocks_ttl,
+             )
++        if self.kv_xfer_max_tokens > 0:
++            logger.info(
++                "NIXL kv_xfer_max_tokens=%d: remote pulls larger than this "
++                "will be skipped in favor of local recompute.",
++                self.kv_xfer_max_tokens,
++            )
+ 
+     def shutdown(self):
+         self._stop_event.set()
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py
+index f59e319472..598be605dc 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/nixl/pull_scheduler.py
+@@ -100,6 +100,17 @@ class NixlPullConnectorScheduler(NixlBaseConnectorScheduler):
+                         self.kv_recompute_threshold,
+                     )
+                     return 0, False
++                # Optional upper bound: skip pull if remote tokens exceed max
++                # (slow interconnect / cost-based recompute). Default off (0).
++                if self.kv_xfer_max_tokens > 0 and count > self.kv_xfer_max_tokens:
++                    logger.info(
++                        "Skipping remote pull for %s: %d remote tokens > "
++                        "kv_xfer_max_tokens %d (local recompute)",
++                        request.request_id,
++                        count,
++                        self.kv_xfer_max_tokens,
++                    )
++                    return 0, False
+                 return count, True
+ 
+         # No remote prefill for this request.
+diff --git a/vllm/v1/core/block_pool.py b/vllm/v1/core/block_pool.py
+index f735a7575a..d3901b97d5 100644
+--- a/vllm/v1/core/block_pool.py
++++ b/vllm/v1/core/block_pool.py
+@@ -198,6 +198,10 @@ class BlockPool:
+         # Callbacks for blocks released with ``unpin_blocks`` whose contents
+         # are still being read until the pool reuses them.
+         self._reuse_watchers: dict[int, Callable[[KVCacheBlock], None]] = {}
++        # DSForge PRE-FRAG-METRIC: count hash evictions on reuse.
++        self.frag_evict_count: int = 0
++        # DSForge TF-01d: proactive cached_free → clean_free reclaims.
++        self.defrag_reclaim_count: int = 0
+ 
+     def get_cached_block(
+         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
+@@ -766,12 +770,17 @@ class BlockPool:
+                 released.append(block)
+         self.free_block_queue.append_n(released)
+ 
+-    def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
++    def _maybe_evict_cached_block(
++        self, block: KVCacheBlock, *, count_frag: bool = True
++    ) -> bool:
+         """If a block is cached in `cached_block_hash_to_block`, we reset its hash
+         metadata and evict it from the cache.
+ 
+         Args:
+             block: The block to evict.
++            count_frag: If True, bump ``frag_evict_count`` (demand reuse path).
++                Proactive TF-01d defrag passes False and tracks
++                ``defrag_reclaim_count`` instead.
+ 
+         Returns:
+             True if the block is evicted, False otherwise.
+@@ -786,6 +795,8 @@ class BlockPool:
+             # The block doesn't have hash, eviction is not needed
+             return False
+ 
++        if count_frag:
++            self.frag_evict_count += 1
+         self._emit_block_removed_events(evicted_hashes)
+         return True
+ 
+@@ -931,6 +942,73 @@ class BlockPool:
+             return 0
+         return 1.0 - (self.get_num_free_blocks() / total_gpu_blocks)
+ 
++    def get_frag_stats(self) -> dict[str, float | int]:
++        """Prefix-cache occupancy stats for DSForge PRE-FRAG-METRIC.
++
++        ``cached_free`` blocks sit in the free queue but still carry a hash;
++        reusing them for new unique content requires eviction. This is the
++        paged-KV analogue of "fragmentation" (not physical contiguity).
++        """
++        live = 0
++        cached_free = 0
++        clean_free = 0
++        for block in self.blocks:
++            if block.is_null:
++                continue
++            if block.ref_cnt > 0:
++                live += 1
++            elif block.block_hash is not None:
++                cached_free += 1
++            else:
++                clean_free += 1
++        total = max(1, self.num_gpu_blocks - 1)
++        return {
++            "num_gpu_blocks": self.num_gpu_blocks,
++            "live": live,
++            "cached_free": cached_free,
++            "clean_free": clean_free,
++            "num_free": self.get_num_free_blocks(),
++            "cached_free_frac": cached_free / total,
++            "clean_free_frac": clean_free / total,
++            "live_util": live / total,
++            "frag_evict_count": self.frag_evict_count,
++            "defrag_reclaim_count": self.defrag_reclaim_count,
++            "cache_entries": len(self.cached_block_hash_to_block),
++        }
++
++    def defrag_cached_free(self, max_blocks: int = 256) -> int:
++        """Strip prefix hashes from free blocks (cached_free → clean_free).
++
++        Does not touch live (ref_cnt>0) blocks or move physical pages. Walks
++        the free queue in eviction order (LRU-first). Returns blocks reclaimed.
++        """
++        if not self.enable_caching or max_blocks <= 0:
++            return 0
++
++        candidates: list[KVCacheBlock] = []
++        block = self.free_block_queue.fake_free_list_head.next_free_block
++        tail = self.free_block_queue.fake_free_list_tail
++        while (
++            block is not None
++            and block is not tail
++            and len(candidates) < max_blocks
++        ):
++            nxt = block.next_free_block
++            if (
++                not block.is_null
++                and block.ref_cnt == 0
++                and block.block_hash is not None
++            ):
++                candidates.append(block)
++            block = nxt
++
++        reclaimed = 0
++        for blk in candidates:
++            if self._maybe_evict_cached_block(blk, count_frag=False):
++                reclaimed += 1
++        self.defrag_reclaim_count += reclaimed
++        return reclaimed
++
+     def take_events(self) -> list[KVCacheEvent]:
+         """Atomically takes all events and clears the queue.
+ 
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index d35b7dfac4..c08c3aae4a 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ import itertools
++import json
++import os
+ import time
+ from collections import defaultdict, deque
+ from collections.abc import Iterable
+@@ -74,6 +76,10 @@ from vllm.v1.metrics.stats import (
+ )
+ from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
++from vllm.v1.spec_decode.dynamic.tokenleap_policy import (
++    TokenLeapDynamicKPolicy,
++    tokenleap_dynamic_k_enabled,
++)
+ from vllm.v1.spec_decode.dynamic.utils import build_dynamic_sd_schedule_lookup
+ from vllm.v1.spec_decode.metrics import SpecDecodingStats
+ from vllm.v1.structured_output import StructuredOutputManager
+@@ -228,6 +234,55 @@ class Scheduler(SchedulerInterface):
+             raise ValueError(
+                 f"Unknown scheduling policy: {self.scheduler_config.policy}"
+             ) from e
++        # DSForge TF-10: preempt lower-priority running reqs when a
++        # higher-priority request is waiting (not only on KV OOM). Default off.
++        extra = self.vllm_config.additional_config or {}
++        if not isinstance(extra, dict):
++            extra = {}
++        self.priority_preempt: bool = bool(extra.get("dsforge_priority_preempt")) or (
++            os.environ.get("DSFORGE_PRIORITY_PREEMPT", "0") == "1"
++        )
++        self.priority_preempt_max_per_step: int = int(
++            extra.get("dsforge_priority_preempt_max_per_step")
++            or os.environ.get("DSFORGE_PRIORITY_PREEMPT_MAX", "8")
++        )
++        if self.priority_preempt:
++            logger.info(
++                "DSForge priority-preempt enabled (max_per_step=%d); "
++                "requires scheduling_policy=priority for effect.",
++                self.priority_preempt_max_per_step,
++            )
++        # DSForge TF-06: TokenLeap adaptive K (default off). Wired after
++        # speculative_config / dynamic_sd_lookup is built below.
++        self.tokenleap_policy: TokenLeapDynamicKPolicy | None = None
++        # DSForge PRE-FRAG-METRIC: periodic kv-frag logs (default off).
++        self.frag_metric: bool = bool(extra.get("dsforge_frag_metric")) or (
++            os.environ.get("DSFORGE_FRAG_METRIC", "0") == "1"
++        )
++        self.frag_metric_every: int = int(
++            extra.get("dsforge_frag_metric_every")
++            or os.environ.get("DSFORGE_FRAG_METRIC_EVERY", "32")
++        )
++        self._frag_metric_steps: int = 0
++        if self.frag_metric:
++            logger.info(
++                "DSForge kv-frag metric enabled (every=%d steps); default-off elsewhere.",
++                self.frag_metric_every,
++            )
++        # DSForge TF-01d: reclaim cached_free hashes (default off).
++        self.kv_defrag: bool = bool(extra.get("dsforge_kv_defrag")) or (
++            os.environ.get("DSFORGE_KV_DEFRAG", "0") == "1"
++        )
++        self.kv_defrag_max_per_step: int = int(
++            extra.get("dsforge_kv_defrag_max_per_step")
++            or os.environ.get("DSFORGE_KV_DEFRAG_MAX", "512")
++        )
++        self._defrag_log_events: int = 0
++        if self.kv_defrag:
++            logger.info(
++                "DSForge kv-defrag enabled (max_per_step=%d); default-off elsewhere.",
++                self.kv_defrag_max_per_step,
++            )
+         # Priority queues for requests.
+         self.waiting = create_request_queue(self.policy)
+         # Waiting requests that hold KV blocks are always drained before
+@@ -338,6 +393,17 @@ class Scheduler(SchedulerInterface):
+                     "This is experimental and may affect speculative-token "
+                     "acceptance rates."
+                 )
++            if (
++                tokenleap_dynamic_k_enabled(self.vllm_config.additional_config)
++                and self.num_spec_tokens
++            ):
++                self.tokenleap_policy = TokenLeapDynamicKPolicy(
++                    max_num_seqs=self.scheduler_config.max_num_seqs,
++                    num_spec_tokens=self.num_spec_tokens,
++                    schedule_lookup=self.dynamic_sd_lookup,
++                )
++                # Expose lookup so decode padding skips fixed 1+K (variable K).
++                self.dynamic_sd_lookup = self.tokenleap_policy.lookup
+ 
+         self.num_hash_lookahead_tokens = vllm_config.num_hash_lookahead_tokens
+         if self.num_hash_lookahead_tokens:
+@@ -698,6 +764,18 @@ class Scheduler(SchedulerInterface):
+ 
+     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
+         self.current_step += 1
++        if self.kv_defrag:
++            reclaimed = self.kv_cache_manager.block_pool.defrag_cached_free(
++                self.kv_defrag_max_per_step
++            )
++            if reclaimed > 0:
++                self._defrag_log_events += 1
++                if self._defrag_log_events <= 8 or self._defrag_log_events % 64 == 0:
++                    logger.info(
++                        "kv-defrag reclaimed=%d events=%d",
++                        reclaimed,
++                        self._defrag_log_events,
++                    )
+         # NOTE(woosuk) on the scheduling algorithm:
+         # There's no "decoding phase" nor "prefill phase" in the scheduler.
+         # Each request just has the num_computed_tokens and
+@@ -713,6 +791,9 @@ class Scheduler(SchedulerInterface):
+         scheduled_resumed_reqs: list[Request] = []
+         scheduled_running_reqs: list[Request] = []
+         preempted_reqs: list[Request] = []
++        # Priority-yield preemptions must NOT block same-step waiting admit
++        # (unlike KV-OOM preempts, which keep the classic gate below).
++        priority_yield_preempted: list[Request] = []
+ 
+         req_to_new_blocks: dict[str, KVCacheBlocks] = {}
+         num_scheduled_tokens: dict[str, int] = {}
+@@ -745,6 +826,23 @@ class Scheduler(SchedulerInterface):
+ 
+         self.kv_cache_manager.new_step_starts()
+ 
++        # DSForge TF-10: yield running low-priority work to higher-priority
++        # waiting requests. Kept off the KV-preempt gate so waiters can enter
++        # in the same step.
++        if self.priority_preempt:
++            self._priority_preempt_for_waiting(
++                scheduled_timestamp, priority_yield_preempted
++            )
++        # Best waiting priority (lower is better); used to skip hogging
++        # lower-priority running work this step when yield is on.
++        hold_for_waiting_pri: int | None = None
++        if (
++            self.priority_preempt
++            and self.policy == SchedulingPolicy.PRIORITY
++            and self.waiting
++        ):
++            hold_for_waiting_pri = self.waiting.peek_request().priority
++
+         # DP prefill balancing: on a throttled (non-cadence-aligned) step, defer
+         # all prefill compute unless saturated.
+         defer_prefills = (
+@@ -796,6 +894,13 @@ class Scheduler(SchedulerInterface):
+             request = self.running[req_index]
+             if input_budget <= draft_slots:
+                 break
++            # Hold token budget for a higher-priority waiter (TF-10 yield).
++            if (
++                hold_for_waiting_pri is not None
++                and request.priority > hold_for_waiting_pri
++            ):
++                req_index += 1
++                continue
+ 
+             if (
+                 request.num_output_placeholders > 0
+@@ -1615,6 +1720,9 @@ class Scheduler(SchedulerInterface):
+                 _, num_waiting = self.get_request_counts()
+                 self.prefill_capacity_bound = num_waiting > len(self.deferred_waiting)
+ 
++        # Fold TF-10 yields into the preempted list after waiting admission.
++        preempted_reqs.extend(priority_yield_preempted)
++
+         # Check if the scheduling constraints are satisfied.
+         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
+         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
+@@ -1708,7 +1816,11 @@ class Scheduler(SchedulerInterface):
+ 
+         # Dynamic speculative decoding: compute optimal K
+         num_spec_tokens_to_schedule = self.num_spec_tokens
+-        if self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
++        if self.tokenleap_policy is not None and len(num_scheduled_tokens) > 0:
++            num_spec_tokens_to_schedule = self.tokenleap_policy.k_for_batch(
++                len(num_scheduled_tokens)
++            )
++        elif self.dynamic_sd_lookup is not None and len(num_scheduled_tokens) > 0:
+             num_spec_tokens_to_schedule = self.dynamic_sd_lookup[
+                 len(num_scheduled_tokens)
+             ]
+@@ -1749,6 +1861,11 @@ class Scheduler(SchedulerInterface):
+             ec_manager_metadata=self.encoder_cache_manager.get_manager_metadata(),
+         )
+ 
++        if self.frag_metric:
++            self._frag_metric_steps += 1
++            if self._frag_metric_steps % max(1, self.frag_metric_every) == 0:
++                self._log_kv_frag_stats()
++
+         # NOTE(Kuntai): this function is designed for multiple purposes:
+         # 1. Plan the KV cache store
+         # 2. Wrap up all the KV cache load / save ops into an opaque object
+@@ -1796,6 +1913,51 @@ class Scheduler(SchedulerInterface):
+             return None
+         return new_block_ids_to_zero or None
+ 
++    def _priority_preempt_for_waiting(
++        self,
++        timestamp: float,
++        preempted_reqs: list[Request],
++    ) -> int:
++        """Preempt worse-priority running requests for a better-priority waiter.
++
++        Default-off DSForge hook (TF-10). Only runs under PRIORITY policy.
++        Returns the number of preemptions performed this call.
++        """
++        if self.policy != SchedulingPolicy.PRIORITY:
++            return 0
++        if not self.waiting or not self.running:
++            return 0
++
++        n = 0
++        max_n = max(0, self.priority_preempt_max_per_step)
++        while n < max_n and self.waiting and self.running:
++            waiting_req = self.waiting.peek_request()
++            candidates = [
++                r
++                for r in self.running
++                if r.priority > waiting_req.priority
++                and self._request_blocks_can_be_freed(r)
++            ]
++            if not candidates:
++                break
++            victim = max(candidates, key=lambda r: (r.priority, r.arrival_time))
++            self.running.remove(victim)
++            self._preempt_request(
++                victim,
++                timestamp,
++                drop_stale_output=self.requires_kv_delivery,
++            )
++            preempted_reqs.append(victim)
++            n += 1
++            logger.info(
++                "DSForge priority-preempt: preempted %s (pri=%s) for waiting %s (pri=%s)",
++                victim.request_id,
++                victim.priority,
++                waiting_req.request_id,
++                waiting_req.priority,
++            )
++        return n
++
+     def _preempt_request(
+         self, request: Request, timestamp: float, drop_stale_output: bool = False
+     ) -> None:
+@@ -2925,6 +3087,14 @@ class Scheduler(SchedulerInterface):
+         """Returns the fraction of the KV cache currently in use (0.0-1.0)."""
+         return self.kv_cache_manager.usage
+ 
++    def _log_kv_frag_stats(self) -> None:
++        """DSForge PRE-FRAG-METRIC: emit one kv-frag JSON line."""
++        try:
++            stats = self.kv_cache_manager.block_pool.get_frag_stats()
++        except Exception:
++            return
++        logger.info("kv-frag %s", json.dumps(stats, separators=(",", ":")))
++
+     def has_request(self, request_id: str) -> bool:
+         return request_id in self.requests
+ 
+@@ -3310,6 +3480,11 @@ class Scheduler(SchedulerInterface):
+         num_invalid_spec_tokens: dict[str, int] | None,
+         request_id: str,
+     ) -> SpecDecodingStats | None:
++        adj_draft = num_draft_tokens
++        if num_invalid_spec_tokens:
++            adj_draft -= num_invalid_spec_tokens.get(request_id, 0)
++        if self.tokenleap_policy is not None and adj_draft > 0:
++            self.tokenleap_policy.observe(adj_draft, num_accepted_tokens)
+         if not self.log_stats or not num_draft_tokens:
+             return None
+         if spec_decoding_stats is None:
+diff --git a/vllm/v1/kv_offload/tiering/fs/manager.py b/vllm/v1/kv_offload/tiering/fs/manager.py
+index 6522cfd236..d94633b4df 100644
+--- a/vllm/v1/kv_offload/tiering/fs/manager.py
++++ b/vllm/v1/kv_offload/tiering/fs/manager.py
+@@ -54,6 +54,10 @@ from vllm.v1.kv_offload.tiering.fs.io import (
+     batch_store_block,
+     probe_o_direct,
+ )
++from vllm.v1.kv_offload.tiering.fs.readiness import (
++    format_fs_readiness_log,
++    probe_fs_tier_readiness,
++)
+ from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+ 
+ if TYPE_CHECKING:
+@@ -117,6 +121,7 @@ class FileSystemTierManager(SecondaryTierManager):
+         enable_kv_events: bool = False,
+         locality: str | None = None,
+         backpressure_detector: BackpressureDetector | None = None,
++        require_warm_fs: bool = False,
+     ):
+         """Args:
+         offloading_spec: Contains normalized offloading configuration and
+@@ -132,6 +137,8 @@ class FileSystemTierManager(SecondaryTierManager):
+         locality: Whether this tier's storage is LOCAL or REMOTE relative
+             to the publishing vLLM instance.
+         backpressure_detector: Optional backpressure detector.
++        require_warm_fs: If True, refuse to start when the FS root has no
++            reusable ``.bin`` blocks (ThermaKV short-tail needs a warm pool).
+ 
+         """
+         super().__init__(
+@@ -208,6 +215,22 @@ class FileSystemTierManager(SecondaryTierManager):
+ 
+         self._lookup_manager = FsAsyncLookupManager(tier=self, tier_type=self.tier_type)
+ 
++        # ThermaKV observability (DSForge T1): cold vs warm persistent FS.
++        # Cheap capped walk — large shared roots must not block startup.
++        self.fs_readiness = probe_fs_tier_readiness(root_dir)
++        logger.info(
++            "%s",
++            format_fs_readiness_log(self.fs_readiness, tier_type=tier_type),
++        )
++        if require_warm_fs and self.fs_readiness.get("status") != "warm":
++            raise ValueError(
++                "ThermaKV require_warm_fs=True but FS root is not warm "
++                f"(status={self.fs_readiness.get('status')}, "
++                f"root_dir={self.fs_readiness.get('root_dir')}). "
++                "Use a persistent filled KV_CACHE_DIR, or run a fill pass "
++                "with require_warm_fs=False first."
++            )
++
+     @override
+     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
+         return RequestOffloadingContext()
+diff --git a/vllm/v1/kv_offload/tiering/spec.py b/vllm/v1/kv_offload/tiering/spec.py
+index 3aec216885..9626aeada3 100644
+--- a/vllm/v1/kv_offload/tiering/spec.py
++++ b/vllm/v1/kv_offload/tiering/spec.py
+@@ -463,6 +463,32 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
+                 self.num_chunks,
+                 len(secondary_tiers),
+             )
++            # ThermaKV observability (DSForge T2): stable metric names for rg.
++            fs_tiers = [
++                t for t in secondary_tiers if getattr(t, "tier_type", "") == "fs"
++            ]
++            if fs_tiers:
++                logger.info(
++                    "ThermaKV FS metrics: chunk_hits=%s chunk_queries=%s "
++                    "promotion_latency=%s read_bytes=%s write_bytes=%s "
++                    "fs_tiers=%s",
++                    TieringOffloadingMetrics.CHUNK_HITS,
++                    TieringOffloadingMetrics.CHUNK_QUERIES,
++                    TieringOffloadingMetrics.PROMOTION_LATENCY,
++                    TieringOffloadingMetrics.READ_BYTES,
++                    TieringOffloadingMetrics.WRITE_BYTES,
++                    len(fs_tiers),
++                )
++                for t in fs_tiers:
++                    readiness = getattr(t, "fs_readiness", None)
++                    if readiness is not None:
++                        logger.info(
++                            "ThermaKV FS tier summary: status=%s root_dir=%s "
++                            "files_sampled=%s",
++                            readiness.get("status"),
++                            readiness.get("root_dir"),
++                            readiness.get("files_sampled"),
++                        )
+ 
+         return self._manager
+ 
